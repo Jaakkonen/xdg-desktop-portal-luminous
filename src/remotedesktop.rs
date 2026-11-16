@@ -465,7 +465,8 @@ impl RemoteDesktopBackend {
         } else {
             get_monitor_info_from_socket(&connection)?
         };
-        // Stream geometry is output-local.
+        // Stream geometry is output-local; the unbound virtual pointer is
+        // normalized over the complete logical desktop, including its origin.
         let monitor = (
             x,
             y,
@@ -474,6 +475,21 @@ impl RemoteDesktopBackend {
             i32::try_from(height)
                 .map_err(|_| zbus::Error::Failure("output height exceeds portal range".into()))?,
         );
+        let rects: Vec<_> = connection
+            .get_all_outputs()
+            .iter()
+            .map(|output| {
+                let region = &output.logical_region.inner;
+                (
+                    region.position.x,
+                    region.position.y,
+                    region.size.width,
+                    region.size.height,
+                )
+            })
+            .collect();
+        let (origin_x, origin_y, desktop_width, desktop_height) = logical_bounds(&rects)
+            .ok_or_else(|| zbus::Error::Failure("invalid logical output layout".into()))?;
         if screen_share_enabled {
             let show_cursor = current_session.cursor_mode.show_cursor();
 
@@ -493,8 +509,12 @@ impl RemoteDesktopBackend {
             ));
             cast_thread = Some(cast_thread_target);
         }
-        let remote_control =
-            RemoteControl::init(x as u32, y as u32, space_width as u32, space_height as u32);
+        let remote_control = RemoteControl::init(
+            (i64::from(x) - i64::from(origin_x)) as u32,
+            (i64::from(y) - i64::from(origin_y)) as u32,
+            desktop_width,
+            desktop_height,
+        );
         self.region = EisRegion {
             x: x as u32,
             y: y as u32,
@@ -800,6 +820,31 @@ fn monitor_stream_properties(x: i32, y: i32, width: i32, height: i32) -> StreamP
     }
 }
 
+/// Bounding box of the outputs' logical rectangles; outputs without a
+/// logical size yet cannot be pointed at and are left out.
+fn logical_bounds(rects: &[(i32, i32, u32, u32)]) -> Option<(i32, i32, u32, u32)> {
+    let mut rects = rects
+        .iter()
+        .filter(|&&(_, _, width, height)| width > 0 && height > 0);
+    let &(mut left, mut top, width, height) = rects.next()?;
+    let (mut right, mut bottom) = (
+        i64::from(left) + i64::from(width),
+        i64::from(top) + i64::from(height),
+    );
+    for &(x, y, width, height) in rects {
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(i64::from(x) + i64::from(width));
+        bottom = bottom.max(i64::from(y) + i64::from(height));
+    }
+    Some((
+        left,
+        top,
+        u32::try_from(right - i64::from(left)).ok()?,
+        u32::try_from(bottom - i64::from(top)).ok()?,
+    ))
+}
+
 #[cfg(test)]
 mod geometry_tests {
     use super::*;
@@ -808,5 +853,26 @@ mod geometry_tests {
         let props = monitor_stream_properties(760, 1440, 1920, 1200);
         assert_eq!(props.position, Some((760, 1440)));
         assert_eq!(props.size, (1920, 1200));
+        assert_eq!(
+            logical_bounds(&[(0, 0, 3440, 1440), (760, 1440, 1920, 1200)]),
+            Some((0, 0, 3440, 2640))
+        );
+    }
+    #[test]
+    fn pointer_extents_use_logical_sizes_and_signed_origins() {
+        // A scaled/rotated monitor's logical rectangle is already transformed.
+        assert_eq!(
+            logical_bounds(&[(-1080, -200, 1080, 1920), (0, 0, 1920, 1080)]),
+            Some((-1080, -200, 3000, 1920))
+        );
+        assert_eq!(
+            logical_bounds(&[(760, 1440, 1920, 1200)]),
+            Some((760, 1440, 1920, 1200))
+        );
+        assert_eq!(
+            logical_bounds(&[(0, 0, 0, 0), (0, 0, 1920, 1080)]),
+            Some((0, 0, 1920, 1080))
+        );
+        assert_eq!(logical_bounds(&[(0, 0, 0, 1200)]), None);
     }
 }
