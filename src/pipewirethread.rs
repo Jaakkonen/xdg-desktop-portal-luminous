@@ -62,23 +62,32 @@ impl ScreencastThread {
         std::thread::spawn(move || {
             match start_stream(connection, overlay_cursor, target) {
                 Ok((loop_, listener, _stream, context, node_id_rx)) => {
-                    tx.send(Ok(node_id_rx)).unwrap();
-                    let weak_loop = loop_.downgrade();
-                    let _receiver = thread_stop_rx.attach(loop_.loop_(), move |()| {
-                        weak_loop.upgrade().unwrap().quit();
-                    });
-                    loop_.run();
+                    if tx.send(Ok(node_id_rx)).is_ok() {
+                        // A stop sent before this attach stays queued in the
+                        // channel's pipe and is delivered on the first iteration.
+                        let weak_loop = loop_.downgrade();
+                        let _receiver = thread_stop_rx.attach(loop_.loop_(), move |()| {
+                            weak_loop.upgrade().unwrap().quit();
+                        });
+                        loop_.run();
+                    }
                     // XXX fix segfault with opposite drop order
                     drop(listener);
                     drop(context);
                 }
-                Err(err) => tx.send(Err(err)).unwrap(),
+                Err(err) => {
+                    let _ = tx.send(Err(err));
+                }
             };
         });
-        Ok(Self {
-            node_id: rx.await??.await??,
+        // Own shutdown before either await: cancelling Start must also stop a
+        // worker that has already created its PipeWire/Wayland resources.
+        let mut thread = Self {
+            node_id: 0,
             thread_stop_tx,
-        })
+        };
+        thread.node_id = rx.await??.await??;
+        Ok(thread)
     }
 
     pub fn node_id(&self) -> u32 {
@@ -87,6 +96,12 @@ impl ScreencastThread {
 
     pub fn stop(&self) {
         let _ = self.thread_stop_tx.send(());
+    }
+}
+
+impl Drop for ScreencastThread {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -344,7 +359,9 @@ fn start_stream(
             match new {
                 StreamState::Paused => {
                     if let Some(node_id_tx) = node_id_tx.take() {
-                        node_id_tx.send(Ok(stream.node_id())).unwrap();
+                        // Start may have been dropped meanwhile; its handle
+                        // then stops this worker.
+                        let _ = node_id_tx.send(Ok(stream.node_id()));
                     }
                 }
                 StreamState::Error(e) => {
