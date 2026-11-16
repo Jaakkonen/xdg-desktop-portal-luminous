@@ -60,6 +60,12 @@ fn set_connection(connection: Connection) {
 fn set_dialog_sender(sender: Sender<Message>) {
     MESSAGE_SENDER.set(sender).expect("Cannot set a OnceLock");
 }
+
+/// Session teardown messages the dialog; tests run without one, so give them a closed channel.
+#[cfg(test)]
+pub fn set_test_dialog_sender() {
+    MESSAGE_SENDER.get_or_init(|| channel(1).0);
+}
 fn async_watcher() -> notify::Result<(RecommendedWatcher, Receiver<notify::Result<Event>>)> {
     let (mut tx, rx) = channel(1);
 

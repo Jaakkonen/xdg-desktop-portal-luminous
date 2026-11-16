@@ -99,9 +99,18 @@ pub struct CastSessionData {
 pub static CAST_SESSIONS: LazyLock<Arc<Mutex<Vec<CastSessionData>>>> =
     LazyLock::new(|| Arc::new(Mutex::new(Vec::new())));
 
-pub async fn append_cast_session(session: CastSessionData) {
-    let mut sessions = CAST_SESSIONS.lock().await;
-    sessions.push(session)
+pub async fn append_cast_session(session: CastSessionData) -> bool {
+    // Close takes these locks in the same order. It must either see and stop
+    // this stream, or finish before we reject its late registration.
+    let sessions = SESSIONS.lock().await;
+    if !sessions
+        .iter()
+        .any(|entry| entry.handle_path.as_str() == session.session_handle)
+    {
+        return false;
+    }
+    CAST_SESSIONS.lock().await.push(session);
+    true
 }
 
 pub async fn remove_cast_session(path: &str) {
@@ -361,11 +370,15 @@ impl ScreenCastBackend {
 
         let node_id = cast_thread.node_id();
 
-        append_cast_session(CastSessionData {
+        if !append_cast_session(CastSessionData {
             session_handle: session_handle.to_string(),
             cast_thread,
         })
-        .await;
+        .await
+        {
+            tracing::warn!("Session was closed while the stream was starting");
+            return Ok(PortalResponse::Other);
+        }
 
         Ok(PortalResponse::Success(StartReturnValue {
             streams: vec![Stream(
@@ -377,5 +390,65 @@ impl ScreenCastBackend {
             )],
             ..Default::default()
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::remove_session;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    async fn check_capture_cleanup(path: &str, close_before_registration: bool) {
+        crate::backend::set_test_dialog_sender();
+        let session = Session::new(
+            zbus::OwnedObjectPath::try_from(path).unwrap(),
+            SessionType::ScreenCast,
+        );
+        append_session(session.clone()).await;
+        let (cast_thread, receiver) = ScreencastThread::test_channel();
+        let main_loop = pipewire::main_loop::MainLoopRc::new(None).unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let observed = stopped.clone();
+        let _receiver = receiver.attach(main_loop.loop_(), move |()| {
+            observed.store(true, Ordering::SeqCst);
+        });
+
+        if close_before_registration {
+            assert!(remove_session(&session).await);
+        }
+        assert_eq!(
+            append_cast_session(CastSessionData {
+                session_handle: path.to_owned(),
+                cast_thread,
+            })
+            .await,
+            !close_before_registration,
+        );
+        if !close_before_registration {
+            assert!(remove_session(&session).await);
+        }
+        main_loop.loop_().iterate(pipewire::loop_::Timeout::None);
+        assert!(
+            stopped.load(Ordering::SeqCst),
+            "capture worker must be stopped"
+        );
+        assert!(
+            !CAST_SESSIONS
+                .lock()
+                .await
+                .iter()
+                .any(|entry| entry.session_handle == path)
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_during_start_rejects_and_stops_late_capture() {
+        check_capture_cleanup("/test/closed_during_start", true).await;
+    }
+
+    #[tokio::test]
+    async fn closing_registered_capture_still_stops_worker() {
+        check_capture_cleanup("/test/closed_after_start", false).await;
     }
 }
