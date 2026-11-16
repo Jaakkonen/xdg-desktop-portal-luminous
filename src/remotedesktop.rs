@@ -153,6 +153,8 @@ pub struct RemoteSessionData {
     pub cast_thread: Option<ScreencastThread>,
     pub remote_control: RemoteControl,
     pub restore_data: Option<RestoreData>,
+    // The selected monitor's logical position and size, reported by every Start.
+    pub monitor: (i32, i32, i32, i32),
 }
 
 impl RemoteSessionData {
@@ -161,12 +163,14 @@ impl RemoteSessionData {
         cast_thread: Option<ScreencastThread>,
         remote_control: RemoteControl,
         restore_data: impl Into<Option<RestoreData>>,
+        monitor: (i32, i32, i32, i32),
     ) -> Self {
         Self {
             session_handle,
             cast_thread,
             remote_control,
             restore_data: restore_data.into(),
+            monitor,
         }
     }
 }
@@ -187,7 +191,11 @@ impl RemoteSessionData {
         let Some(cast_thread) = &self.cast_thread else {
             return vec![];
         };
-        vec![Stream(cast_thread.node_id(), StreamProperties::default())]
+        let (x, y, width, height) = self.monitor;
+        vec![Stream(
+            cast_thread.node_id(),
+            monitor_stream_properties(x, y, width, height),
+        )]
     }
 }
 
@@ -418,9 +426,10 @@ impl RemoteDesktopBackend {
             space_height,
             x,
             y,
+            width,
+            height,
             wl_output,
             output_name,
-            ..
         } = if let Some(RestoreData {
             vendor_name,
             version,
@@ -456,6 +465,15 @@ impl RemoteDesktopBackend {
         } else {
             get_monitor_info_from_socket(&connection)?
         };
+        // Stream geometry is output-local.
+        let monitor = (
+            x,
+            y,
+            i32::try_from(width)
+                .map_err(|_| zbus::Error::Failure("output width exceeds portal range".into()))?,
+            i32::try_from(height)
+                .map_err(|_| zbus::Error::Failure("output height exceeds portal range".into()))?,
+        );
         if screen_share_enabled {
             let show_cursor = current_session.cursor_mode.show_cursor();
 
@@ -471,11 +489,7 @@ impl RemoteDesktopBackend {
             let node_id = cast_thread_target.node_id();
             streams.push(Stream(
                 node_id,
-                StreamProperties {
-                    size: (space_width, space_height),
-                    source_type: SourceType::Monitor,
-                    ..Default::default()
-                },
+                monitor_stream_properties(monitor.0, monitor.1, monitor.2, monitor.3),
             ));
             cast_thread = Some(cast_thread_target);
         }
@@ -500,6 +514,7 @@ impl RemoteDesktopBackend {
             cast_thread,
             remote_control,
             restore_data.clone(),
+            monitor,
         ))
         .await;
         drop(locked_sessions);
@@ -773,5 +788,25 @@ pub fn get_monitor_info_from_socket(
             output_name: screen_info.name.to_owned(),
             wl_output: screen_info.wl_output,
         })
+    }
+}
+
+fn monitor_stream_properties(x: i32, y: i32, width: i32, height: i32) -> StreamProperties {
+    StreamProperties {
+        position: Some((x, y)),
+        size: (width, height),
+        source_type: SourceType::Monitor,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+    #[test]
+    fn selected_monitor_geometry_does_not_include_other_outputs() {
+        let props = monitor_stream_properties(760, 1440, 1920, 1200);
+        assert_eq!(props.position, Some((760, 1440)));
+        assert_eq!(props.size, (1920, 1200));
     }
 }
