@@ -90,6 +90,18 @@ impl ScreencastThread {
         Ok(thread)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_channel() -> (Self, pipewire::channel::Receiver<()>) {
+        let (thread_stop_tx, receiver) = pipewire::channel::channel();
+        (
+            Self {
+                node_id: 0,
+                thread_stop_tx,
+            },
+            receiver,
+        )
+    }
+
     pub fn node_id(&self) -> u32 {
         self.node_id
     }
