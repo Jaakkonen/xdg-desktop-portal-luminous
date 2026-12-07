@@ -30,6 +30,7 @@ use crate::session::{
     CursorMode, PersistMode, SESSIONS, Session, SessionType, SourceType, append_session,
 };
 
+use crate::chooser::{self, Choice, Shot};
 use crate::dialog::{CopySelect, Message, TopLevelInfo, WlOutputInfo};
 
 //use libwaysip::{SelectionType, WaySip};
@@ -123,6 +124,51 @@ pub struct ScreenCastBackend {
     pub receiver: Receiver<CopySelect>,
 }
 
+impl ScreenCastBackend {
+    async fn choose_builtin(
+        &mut self,
+        outputs: &[OutputInfo],
+        output_shots: Vec<Shot>,
+        windows: &[TopLevel],
+        toplevel_shots: Vec<Shot>,
+        show_cursor: bool,
+    ) -> Choice {
+        use iced::widget::image::Handle;
+        let handle = |shot: Shot| {
+            shot.map(|rgba| Handle::from_rgba(rgba.width(), rgba.height(), rgba.into_raw()))
+        };
+        let top_levels = windows
+            .iter()
+            .zip(toplevel_shots)
+            .map(|(top_level, shot)| TopLevelInfo {
+                top_level: top_level.clone(),
+                image: handle(shot),
+            })
+            .collect();
+        let screens = outputs
+            .iter()
+            .zip(output_shots)
+            .map(|(output, shot)| WlOutputInfo {
+                output: output.clone(),
+                image: handle(shot),
+            })
+            .collect();
+        let _ = self
+            .sender
+            .send(Message::ScreenCastOpen {
+                top_levels,
+                screens,
+                show_cursor,
+            })
+            .await;
+        match self.receiver.next().await {
+            Some(CopySelect::Screen { index, .. }) => Choice::Screen(index),
+            Some(CopySelect::Window { index, .. }) => Choice::Window(index),
+            _ => Choice::Cancel,
+        }
+    }
+}
+
 #[interface(name = "org.freedesktop.impl.portal.ScreenCast")]
 impl ScreenCastBackend {
     #[zbus(property, name = "version")]
@@ -197,7 +243,7 @@ impl ScreenCastBackend {
         &mut self,
         _request_handle: ObjectPath<'_>,
         session_handle: ObjectPath<'_>,
-        _app_id: String,
+        app_id: String,
         _parent_window: String,
         _options: HashMap<String, Variant<'_>>,
     ) -> zbus::fdo::Result<PortalResponse<StartReturnValue>> {
@@ -234,14 +280,23 @@ impl ScreenCastBackend {
         let show_cursor = current_session.cursor_mode.show_cursor();
         let connection = libwayshot::WayshotConnection::new().unwrap();
 
-        use iced::widget::image;
+        // libwayshot uses another image version; keep pixels as this crate's type so
+        // both the external chooser (PNG files) and the built-in picker can use them.
+        macro_rules! to_shot {
+            ($capture:expr) => {
+                $capture.ok().and_then(|data| -> Shot {
+                    let rgba = data.to_rgba8();
+                    image::RgbaImage::from_raw(rgba.width(), rgba.height(), rgba.into_raw())
+                })
+            };
+        }
         let top_levels = connection.get_all_toplevels();
-        let mut top_levels_iced = vec![];
+        let mut toplevel_shots: Vec<Shot> = vec![];
         use std::sync::mpsc;
         // NOTE: seems that when we shot the screen first time, it will influence the status later
         if self.toplevel_capture_support {
-            top_levels_iced = {
-                let tasks: Vec<(TopLevel, mpsc::Receiver<Option<image::Handle>>)> = top_levels
+            toplevel_shots = {
+                let tasks: Vec<mpsc::Receiver<Shot>> = top_levels
                     .iter()
                     .map(|top_level| {
                         let way_conn = connection.try_clone();
@@ -253,29 +308,19 @@ impl ScreenCastBackend {
                                 return;
                             };
 
-                            let image = way_conn
-                                .screenshot_toplevel(top_level2, show_cursor)
-                                .map(|data| {
-                                    let rgba_data = data.to_rgba8();
-                                    image::Handle::from_rgba(
-                                        rgba_data.width(),
-                                        rgba_data.height(),
-                                        rgba_data.into_raw(),
-                                    )
-                                })
-                                .ok();
+                            let image =
+                                to_shot!(way_conn.screenshot_toplevel(top_level2, show_cursor));
                             let _ = sender.send(image);
                         });
-                        (top_level.clone(), receiver)
+                        receiver
                     })
                     .collect();
                 tasks
                     .into_iter()
-                    .map(|(top_level, receiver)| TopLevelInfo {
-                        top_level,
-                        image: receiver
+                    .map(|receiver| {
+                        receiver
                             .recv_timeout(std::time::Duration::from_millis(500))
-                            .unwrap_or(None),
+                            .unwrap_or(None)
                     })
                     .collect()
             };
@@ -291,63 +336,63 @@ impl ScreenCastBackend {
             )
         } else {
             // NOTE: seems that when we shot the screen first time, it will influence the status later
-            let outputs_iced: Vec<WlOutputInfo> = std::thread::scope(|scope| {
-                let tasks: Vec<(OutputInfo, ScopedJoinHandle<Option<image::Handle>>)> = outputs
+            let output_shots: Vec<Shot> = std::thread::scope(|scope| {
+                let tasks: Vec<ScopedJoinHandle<Shot>> = outputs
                     .iter()
                     .map(|output| {
                         let way_conn = connection.try_clone();
-                        (
-                            output.clone(),
-                            scope.spawn(move || {
-                                let Ok(way_conn) = way_conn else {
-                                    return None;
-                                };
+                        scope.spawn(move || {
+                            let Ok(way_conn) = way_conn else {
+                                return None;
+                            };
 
-                                way_conn
-                                    .screenshot_single_output(output, show_cursor)
-                                    .map(|data| {
-                                        let rgba_data = data.to_rgba8();
-                                        image::Handle::from_rgba(
-                                            rgba_data.width(),
-                                            rgba_data.height(),
-                                            rgba_data.into_raw(),
-                                        )
-                                    })
-                                    .ok()
-                            }),
-                        )
+                            to_shot!(way_conn.screenshot_single_output(output, show_cursor))
+                        })
                     })
                     .collect();
                 tasks
                     .into_iter()
-                    .map(|(output, task)| WlOutputInfo {
-                        output,
-                        image: task.join().unwrap_or(None),
-                    })
+                    .map(|task| task.join().unwrap_or(None))
                     .collect()
             });
 
-            let _ = self
-                .sender
-                .send(Message::ScreenCastOpen {
-                    top_levels: top_levels_iced,
-                    screens: outputs_iced,
-                    show_cursor,
-                })
-                .await;
-            let Some(select) = self.receiver.next().await else {
-                return Ok(PortalResponse::Cancelled);
+            let windows = &top_levels[..toplevel_shots.len()];
+            let shots = Arc::new(chooser::Shots {
+                screens: output_shots,
+                windows: toplevel_shots,
+            });
+            let choice = match chooser::configured().await {
+                Some(command) => {
+                    chooser::choose(
+                        &command,
+                        session_handle.as_str(),
+                        &app_id,
+                        outputs,
+                        windows,
+                        shots.clone(),
+                    )
+                    .await
+                }
+                None => Choice::Builtin,
             };
-            match select {
-                CopySelect::Screen { index, .. } => (
+            let choice = if choice == Choice::Builtin {
+                // The chooser has finished with its copy of the captures.
+                let shots = Arc::try_unwrap(shots).unwrap_or_else(|shots| (*shots).clone());
+                self.choose_builtin(outputs, shots.screens, windows, shots.windows, show_cursor)
+                    .await
+            } else {
+                choice
+            };
+            match choice {
+                Choice::Screen(index) => (
                     CastTarget::Screen(outputs[index].wl_output.clone()),
                     SourceType::Monitor,
                 ),
-                CopySelect::Window { index, .. } => (
+                Choice::Window(index) => (
                     CastTarget::TopLevel(top_levels[index].handle.clone()),
                     SourceType::Window,
                 ),
-                _ => {
+                Choice::Cancel | Choice::Builtin => {
                     return Ok(PortalResponse::Cancelled);
                 }
             }

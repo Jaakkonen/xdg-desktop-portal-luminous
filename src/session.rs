@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use zbus::Type;
 
 use std::sync::{Arc, LazyLock};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::{
     clipboard::remove_clipboard_session,
@@ -15,6 +15,9 @@ use crate::{
 
 pub static SESSIONS: LazyLock<Arc<Mutex<Vec<Session>>>> =
     LazyLock::new(|| Arc::new(Mutex::new(Vec::new())));
+
+/// Wakes tasks waiting on a session, such as an open source chooser.
+pub static SESSION_CLOSED: Notify = Notify::const_new();
 
 pub async fn append_session(session: Session) {
     let mut sessions = SESSIONS.lock().await;
@@ -39,6 +42,7 @@ pub async fn remove_session(session: &Session) -> bool {
     remove_capture_session(session.handle_path.as_ref()).await;
     remove_clipboard_session(session.handle_path.as_ref()).await;
     sessions.remove(index);
+    SESSION_CLOSED.notify_waiters();
     true
 }
 

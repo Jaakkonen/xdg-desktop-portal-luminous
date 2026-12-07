@@ -1,6 +1,7 @@
 mod access;
 mod backend;
 mod background;
+mod chooser;
 mod clipboard;
 mod dialog;
 mod eis_server;

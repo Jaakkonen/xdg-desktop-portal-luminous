@@ -34,6 +34,56 @@ reduced_motion = "reduced" # enable reduced motion
 screenshot_permission_check = false # disable the permission check dialog
 remote_permission_check = true # if set as false, will always try to skip the dialog, if there is only one screen
 usb_permission_check = true # if set as false, will always try to skip the dialog
+screencast_chooser_cmd = "my-picker" # pick ScreenCast sources with this command instead of the built-in picker
+```
+
+### External source chooser
+
+When `screencast_chooser_cmd` is set, ScreenCast runs it with `/bin/sh -c`
+instead of showing the built-in picker. It only affects ScreenCast source
+selection; the RemoteDesktop monitor picker is unchanged. If the headless
+selector socket (`$XDG_RUNTIME_DIR/luminus_selector.sock`) exists, that socket
+is used instead and the command is not run.
+
+The command reads one JSON object on stdin:
+
+```json
+{
+  "app_id": "org.mozilla.firefox",
+  "screens": [
+    {"name": "DP-1", "description": "Dell Inc. U2720Q", "width": 1920, "height": 1080, "thumbnail": "/run/user/1000/luminous-chooser-abc123/screen-0.png"}
+  ],
+  "windows": [
+    {"title": "Inbox", "app_id": "org.gnome.Evolution", "thumbnail": null}
+  ]
+}
+```
+
+`width` and `height` are the output's logical size. `thumbnail` is the path of
+a PNG preview (at most 640 px on its longer side), or `null` if the capture
+or the file failed. The previews show screen contents, so they are written to
+a private (`0700`) directory under `$XDG_RUNTIME_DIR` and removed when the
+request finishes. `windows` is empty when the compositor cannot capture windows.
+
+The command prints its answer as one line on stdout:
+
+- `screen <index>` or `window <index>`: share that entry (0-based);
+- `default`: show the built-in picker instead;
+- `cancel`, or anything else: cancel the request.
+
+A non-zero exit status also cancels the request. That includes a mistyped
+command: `/bin/sh` exits with 127, which Luminous logs as a warning. The
+built-in picker is shown only when `/bin/sh` itself cannot be started or the
+request cannot be encoded. The command runs in its own process group; if the
+session is closed while it runs, the group receives `SIGTERM`, then `SIGKILL`
+after two seconds, and the request is cancelled. Persistent sessions are not
+removed on close, so closing one does not stop its chooser.
+
+The request is JSON so that a chooser can show names, sizes and previews
+together. A line-based menu needs a small adapter, for example:
+
+```toml
+screencast_chooser_cmd = """jq -r '.screens | to_entries[] | "screen \\(.key) \\(.value.name) \\(.value.description)"' | wofi --dmenu | cut -d' ' -f1-2"""
 ```
 
 ## How to set priority of portal backend:
