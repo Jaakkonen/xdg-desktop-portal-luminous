@@ -278,6 +278,7 @@ pub enum Message {
     CloseBackgroundPrompt {
         handle: String,
     },
+    Escape(iced::window::Id),
     UsbAcquireDialog {
         app_id: String,
         entries: Vec<UsbDeviceEntry>,
@@ -1222,6 +1223,24 @@ impl AreaSelectorGUI {
 
                 Task::none()
             }
+            Message::Escape(id) => {
+                // Only the open dialog's own window counts; keys reaching
+                // other windows, such as InputCapture overlays, are ignored.
+                if self.window_id != Some(id) {
+                    return Task::none();
+                }
+                let select = match self.gui_mode {
+                    GuiMode::ScreenCast | GuiMode::ScreenShot => CopySelect::Cancel,
+                    GuiMode::PermissionPrompt { .. } => {
+                        CopySelect::Permission(PermissionResult::Reject)
+                    }
+                    GuiMode::UsbPrompt => CopySelect::Usb(Vec::new()),
+                    // No neutral answer: Deny kills the app and is stored,
+                    // and "Allow once" lets it run in the background.
+                    GuiMode::BackgroundPrompt => return Task::none(),
+                };
+                self.update(Message::Selected { id, select })
+            }
             _ => unreachable!(),
         }
     }
@@ -1637,7 +1656,19 @@ impl AreaSelectorGUI {
     }
 
     fn subscription(&self) -> iced::Subscription<Message> {
+        use iced::keyboard::{Event as KeyEvent, Key, key::Named};
         iced::Subscription::batch(vec![
+            event::listen_with(|event, status, id| match (event, status) {
+                (
+                    iced::Event::Keyboard(KeyEvent::KeyPressed {
+                        key: Key::Named(Named::Escape),
+                        modifiers,
+                        ..
+                    }),
+                    iced::event::Status::Ignored,
+                ) if modifiers.is_empty() => Some(Message::Escape(id)),
+                _ => None,
+            }),
             event::listen_with(|event, status, id| match status {
                 iced::event::Status::Captured => None,
                 iced::event::Status::Ignored => {
