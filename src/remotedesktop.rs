@@ -153,20 +153,23 @@ pub struct RemoteSessionData {
     pub cast_thread: Option<ScreencastThread>,
     pub remote_control: RemoteControl,
     pub restore_data: Option<RestoreData>,
+    stream_properties: StreamProperties,
 }
 
 impl RemoteSessionData {
-    pub fn new(
+    fn new(
         session_handle: String,
         cast_thread: Option<ScreencastThread>,
         remote_control: RemoteControl,
         restore_data: impl Into<Option<RestoreData>>,
+        stream_properties: StreamProperties,
     ) -> Self {
         Self {
             session_handle,
             cast_thread,
             remote_control,
             restore_data: restore_data.into(),
+            stream_properties,
         }
     }
 }
@@ -187,7 +190,10 @@ impl RemoteSessionData {
         let Some(cast_thread) = &self.cast_thread else {
             return vec![];
         };
-        vec![Stream(cast_thread.node_id(), StreamProperties::default())]
+        vec![Stream(
+            cast_thread.node_id(),
+            self.stream_properties.clone(),
+        )]
     }
 }
 
@@ -418,9 +424,10 @@ impl RemoteDesktopBackend {
             space_height,
             x,
             y,
+            width,
+            height,
             wl_output,
             output_name,
-            ..
         } = if let Some(RestoreData {
             vendor_name,
             version,
@@ -456,6 +463,13 @@ impl RemoteDesktopBackend {
         } else {
             get_monitor_info_from_socket(&connection)?
         };
+        // The stream is the selected output, in compositor logical coordinates.
+        let stream_properties = StreamProperties {
+            position: Some((x, y)),
+            size: (width as i32, height as i32),
+            source_type: SourceType::Monitor,
+            ..Default::default()
+        };
         if screen_share_enabled {
             let show_cursor = current_session.cursor_mode.show_cursor();
 
@@ -469,14 +483,7 @@ impl RemoteDesktopBackend {
                     })?;
 
             let node_id = cast_thread_target.node_id();
-            streams.push(Stream(
-                node_id,
-                StreamProperties {
-                    size: (space_width, space_height),
-                    source_type: SourceType::Monitor,
-                    ..Default::default()
-                },
-            ));
+            streams.push(Stream(node_id, stream_properties.clone()));
             cast_thread = Some(cast_thread_target);
         }
         let remote_control =
@@ -500,6 +507,7 @@ impl RemoteDesktopBackend {
             cast_thread,
             remote_control,
             restore_data.clone(),
+            stream_properties,
         ))
         .await;
         drop(locked_sessions);
