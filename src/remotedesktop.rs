@@ -154,6 +154,8 @@ pub struct RemoteSessionData {
     pub remote_control: RemoteControl,
     pub restore_data: Option<RestoreData>,
     stream_properties: StreamProperties,
+    pointer: PointerMapping,
+    eis_regions: Vec<EisRegion>,
 }
 
 impl RemoteSessionData {
@@ -163,6 +165,8 @@ impl RemoteSessionData {
         remote_control: RemoteControl,
         restore_data: impl Into<Option<RestoreData>>,
         stream_properties: StreamProperties,
+        pointer: PointerMapping,
+        eis_regions: Vec<EisRegion>,
     ) -> Self {
         Self {
             session_handle,
@@ -170,6 +174,8 @@ impl RemoteSessionData {
             remote_control,
             restore_data: restore_data.into(),
             stream_properties,
+            pointer,
+            eis_regions,
         }
     }
 }
@@ -222,6 +228,29 @@ async fn notify_input_event(
     session_handle: ObjectPath<'_>,
     event: InputRequest,
 ) -> zbus::fdo::Result<()> {
+    notify_session_input_event(session_handle, |_| event).await
+}
+
+/// D-Bus clients give absolute coordinates in the stream, i.e. relative to
+/// the selected output; the virtual pointer takes them relative to the
+/// layout's bounding box.
+async fn notify_stream_input_event(
+    session_handle: ObjectPath<'_>,
+    x: f64,
+    y: f64,
+    event: impl FnOnce(f64, f64) -> InputRequest,
+) -> zbus::fdo::Result<()> {
+    notify_session_input_event(session_handle, |session| {
+        let (x, y) = session.pointer.stream_to_pointer(x, y);
+        event(x, y)
+    })
+    .await
+}
+
+async fn notify_session_input_event(
+    session_handle: ObjectPath<'_>,
+    event: impl FnOnce(&RemoteSessionData) -> InputRequest,
+) -> zbus::fdo::Result<()> {
     let mut remote_sessions = REMOTE_SESSIONS.lock().await;
     let Some(session) = remote_sessions
         .iter_mut()
@@ -229,6 +258,7 @@ async fn notify_input_event(
     else {
         return Ok(());
     };
+    let event = event(session);
     let remote_control = &session.remote_control;
     remote_control
         .sender
@@ -260,7 +290,6 @@ pub struct RemoteDesktopBackend {
     last_file: Option<UnixStream>,
     sender: FutSender<Message>,
     receiver: FutReceiver<CopySelect>,
-    region: EisRegion,
 }
 
 impl RemoteDesktopBackend {
@@ -269,7 +298,6 @@ impl RemoteDesktopBackend {
             last_file: None,
             sender,
             receiver,
-            region: EisRegion::default(),
         }
     }
 }
@@ -420,8 +448,6 @@ impl RemoteDesktopBackend {
         let connection =
             libwayshot::WayshotConnection::from_connection(get_wlconnection()).unwrap();
         let RemoteInfo {
-            space_width,
-            space_height,
             x,
             y,
             width,
@@ -441,11 +467,6 @@ impl RemoteDesktopBackend {
                 .iter()
                 .find(|output_info| output_info.name == data.display)
         {
-            let libwayshot::Size {
-                width: space_width,
-                height: space_height,
-            } = space_size(&connection);
-
             let libwayshot::region::Position { x, y } = display.logical_region.inner.position;
             // EIS / virtual-pointer coords are compositor-logical (fractional scale).
             // Match input_capture, which already uses logical_region.
@@ -453,8 +474,6 @@ impl RemoteDesktopBackend {
             RemoteInfo {
                 x,
                 y,
-                space_width,
-                space_height,
                 width,
                 height,
                 output_name: display.name.to_owned(),
@@ -470,6 +489,24 @@ impl RemoteDesktopBackend {
             source_type: SourceType::Monitor,
             ..Default::default()
         };
+        let outputs: Vec<_> = connection
+            .get_all_outputs()
+            .iter()
+            .map(LogicalRect::from)
+            .collect();
+        let monitor = LogicalRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let layout = LayoutBox::new(&outputs, monitor);
+        let pointer = layout.pointer_mapping(monitor);
+        if layout.is_empty() {
+            tracing::warn!(
+                "No output has a logical size; absolute pointer and touch input is ignored"
+            );
+        }
         if screen_share_enabled {
             let show_cursor = current_session.cursor_mode.show_cursor();
 
@@ -486,14 +523,10 @@ impl RemoteDesktopBackend {
             streams.push(Stream(node_id, stream_properties.clone()));
             cast_thread = Some(cast_thread_target);
         }
-        let remote_control =
-            RemoteControl::init(x as u32, y as u32, space_width as u32, space_height as u32);
-        self.region = EisRegion {
-            x: x as u32,
-            y: y as u32,
-            width: space_width as u32,
-            height: space_height as u32,
-        };
+        let remote_control = RemoteControl::init(layout.width, layout.height);
+        // EIS clients send absolute coordinates inside these regions, which use
+        // the virtual pointer's space: EIS regions cannot be negative.
+        let eis_regions = layout.eis_regions(&outputs);
         let restore_data = current_session.persist_mode.is_persist().then(|| {
             RestoreData::new(LuminousData {
                 display: output_name,
@@ -508,6 +541,8 @@ impl RemoteDesktopBackend {
             remote_control,
             restore_data.clone(),
             stream_properties,
+            pointer,
+            eis_regions,
         ))
         .await;
         drop(locked_sessions);
@@ -545,7 +580,10 @@ impl RemoteDesktopBackend {
         x: f64,
         y: f64,
     ) -> zbus::fdo::Result<()> {
-        notify_input_event(session_handle, InputRequest::PointerMotionAbsolute { x, y }).await
+        notify_stream_input_event(session_handle, x, y, |x, y| {
+            InputRequest::PointerMotionAbsolute { x, y }
+        })
+        .await
     }
 
     async fn notify_pointer_button(
@@ -631,7 +669,12 @@ impl RemoteDesktopBackend {
         x: f64,
         y: f64,
     ) -> zbus::fdo::Result<()> {
-        notify_input_event(session_handle, InputRequest::TouchDown { slot, x, y }).await
+        notify_stream_input_event(session_handle, x, y, |x, y| InputRequest::TouchDown {
+            slot,
+            x,
+            y,
+        })
+        .await
     }
 
     async fn notify_touch_motion(
@@ -656,12 +699,23 @@ impl RemoteDesktopBackend {
     }
 
     #[zbus(name = "ConnectToEIS")]
-    fn connect_to_eis(
+    async fn connect_to_eis(
         &mut self,
         session_handle: ObjectPath<'_>,
         _app_id: String,
         _options: HashMap<String, Variant<'_>>,
     ) -> zbus::fdo::Result<Fd<'_>> {
+        // The regions come from the outputs chosen in Start, which the
+        // specification requires before ConnectToEIS.
+        let regions = REMOTE_SESSIONS
+            .lock()
+            .await
+            .iter()
+            .find(|session| session.session_handle == session_handle.as_str())
+            .map(|session| session.eis_regions.clone())
+            .ok_or_else(|| {
+                zbus::fdo::Error::Failed("ConnectToEIS called before Start".to_owned())
+            })?;
         let listener = eis::Listener::bind_auto()
             .map_err(|e| zbus::Error::Failure(format!("Failed to create EIS listener: {}", e)))?;
 
@@ -677,7 +731,7 @@ impl RemoteDesktopBackend {
             .send(EisServerMsg::NewListener(
                 listener,
                 session_handle.to_string(),
-                self.region,
+                regions,
             ))
             .unwrap();
 
@@ -689,40 +743,15 @@ impl RemoteDesktopBackend {
 pub struct RemoteInfo {
     pub x: i32,
     pub y: i32,
-    pub space_width: i32,
-    pub space_height: i32,
     pub width: u32,
     pub height: u32,
     pub output_name: String,
     pub wl_output: wl_output::WlOutput,
 }
 
-pub fn space_size(connection: &WayshotConnection) -> libwayshot::Size<i32> {
-    let mut space_width = 0;
-    let mut space_height = 0;
-
-    let outputs = connection.get_all_outputs();
-    for output in outputs {
-        let libwayshot::region::Position { x, y } = output.logical_region.inner.position;
-        // Match input_capture: logical size so absolute pointer coords match the compositor.
-        let libwayshot::region::Size { width, height } = output.logical_region.inner.size;
-        space_width = space_width.max(width as i32 + x);
-        space_height = space_height.max(height as i32 + y)
-    }
-
-    libwayshot::Size {
-        width: space_width,
-        height: space_height,
-    }
-}
-
 pub fn get_monitor_info_from_socket(
     connection: &WayshotConnection,
 ) -> zbus::fdo::Result<RemoteInfo> {
-    let libwayshot::Size {
-        width: space_width,
-        height: space_height,
-    } = space_size(connection);
     let outputs = connection.get_all_outputs();
     if outputs.len() == 1 {
         let output = &outputs[0];
@@ -732,8 +761,6 @@ pub fn get_monitor_info_from_socket(
         return Ok(RemoteInfo {
             x,
             y,
-            space_width,
-            space_height,
             width,
             height,
             output_name: output.name.to_owned(),
@@ -751,8 +778,6 @@ pub fn get_monitor_info_from_socket(
             y,
             width,
             height,
-            space_width,
-            space_height,
             output_name: output.name.to_owned(),
             wl_output: output.wl_output.clone(),
         })
@@ -776,10 +801,186 @@ pub fn get_monitor_info_from_socket(
             y,
             width: width as u32,
             height: height as u32,
-            space_width,
-            space_height,
             output_name: screen_info.name.to_owned(),
             wl_output: screen_info.wl_output,
         })
+    }
+}
+
+/// A rectangle in the compositor's logical coordinate space (`xdg_output`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LogicalRect {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+impl From<&libwayshot::output::OutputInfo> for LogicalRect {
+    fn from(output: &libwayshot::output::OutputInfo) -> Self {
+        let libwayshot::region::Region { position, size } = output.logical_region.inner;
+        Self {
+            x: position.x,
+            y: position.y,
+            width: size.width,
+            height: size.height,
+        }
+    }
+}
+
+/// The bounding box of the outputs, origin included. An unbound virtual
+/// pointer's `motion_absolute` spans this box (`width` x `height`), and
+/// absolute coordinates sent to it are relative to its top-left corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LayoutBox {
+    left: i64,
+    top: i64,
+    width: u32,
+    height: u32,
+}
+
+impl LayoutBox {
+    /// Outputs without a logical size cannot be pointed at and are left out.
+    fn new(outputs: &[LogicalRect], monitor: LogicalRect) -> Self {
+        let mut edges: Option<(i64, i64, i64, i64)> = None;
+        for rect in outputs
+            .iter()
+            .chain([&monitor])
+            .filter(|rect| rect.width > 0 && rect.height > 0)
+        {
+            let (l, t) = (i64::from(rect.x), i64::from(rect.y));
+            let (r, b) = (l + i64::from(rect.width), t + i64::from(rect.height));
+            edges = Some(match edges {
+                None => (l, t, r, b),
+                Some((left, top, right, bottom)) => {
+                    (left.min(l), top.min(t), right.max(r), bottom.max(b))
+                }
+            });
+        }
+        let (left, top, right, bottom) = edges.unwrap_or_default();
+        Self {
+            left,
+            top,
+            width: u32::try_from(right - left).unwrap_or(u32::MAX),
+            height: u32::try_from(bottom - top).unwrap_or(u32::MAX),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    /// `rect`'s top-left corner relative to the box's.
+    fn offset(&self, rect: LogicalRect) -> (u32, u32) {
+        let offset = |position: i32, origin: i64| {
+            u32::try_from(i64::from(position) - origin).unwrap_or_default()
+        };
+        (offset(rect.x, self.left), offset(rect.y, self.top))
+    }
+
+    fn pointer_mapping(&self, monitor: LogicalRect) -> PointerMapping {
+        let (offset_x, offset_y) = self.offset(monitor);
+        PointerMapping { offset_x, offset_y }
+    }
+
+    /// One region per output, in the box's coordinates.
+    fn eis_regions(&self, outputs: &[LogicalRect]) -> Vec<EisRegion> {
+        outputs
+            .iter()
+            .filter(|rect| rect.width > 0 && rect.height > 0)
+            .map(|&rect| {
+                let (x, y) = self.offset(rect);
+                EisRegion {
+                    x,
+                    y,
+                    width: rect.width,
+                    height: rect.height,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Where the selected monitor's top-left corner lies in the layout box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PointerMapping {
+    offset_x: u32,
+    offset_y: u32,
+}
+
+impl PointerMapping {
+    /// Negative stream coordinates stay on the monitor's edge.
+    fn stream_to_pointer(&self, x: f64, y: f64) -> (f64, f64) {
+        (
+            x.max(0.0) + f64::from(self.offset_x),
+            y.max(0.0) + f64::from(self.offset_y),
+        )
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, width: u32, height: u32) -> LogicalRect {
+        LogicalRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn region(x: u32, y: u32, width: u32, height: u32) -> EisRegion {
+        EisRegion {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn layout_at_origin_keeps_compositor_coordinates() {
+        let left = rect(0, 0, 3440, 1440);
+        let below = rect(760, 1440, 1920, 1200);
+        let outputs = [left, below];
+        let layout = LayoutBox::new(&outputs, below);
+        assert_eq!((layout.width, layout.height), (3440, 2640));
+        assert_eq!(
+            layout.pointer_mapping(below).stream_to_pointer(10.0, 20.0),
+            (770.0, 1460.0)
+        );
+        assert_eq!(
+            layout.eis_regions(&outputs),
+            [region(0, 0, 3440, 1440), region(760, 1440, 1920, 1200)]
+        );
+    }
+
+    #[test]
+    fn negative_origin_is_moved_to_zero() {
+        let portrait = rect(-1080, -200, 1080, 1920);
+        let main = rect(0, 0, 1920, 1080);
+        let outputs = [portrait, main];
+        let layout = LayoutBox::new(&outputs, main);
+        assert_eq!((layout.width, layout.height), (3000, 1920));
+        let pointer = layout.pointer_mapping(main);
+        assert_eq!(pointer.stream_to_pointer(960.5, 540.0), (2040.5, 740.0));
+        assert_eq!(pointer.stream_to_pointer(-10.0, -1.0), (1080.0, 200.0));
+        assert_eq!(
+            layout.eis_regions(&outputs),
+            [region(0, 0, 1080, 1920), region(1080, 200, 1920, 1080)]
+        );
+    }
+
+    #[test]
+    fn outputs_without_logical_size_are_left_out() {
+        let main = rect(0, 0, 1920, 1080);
+        let unsized_output = rect(-500, -500, 0, 0);
+        let outputs = [unsized_output, main];
+        let layout = LayoutBox::new(&outputs, main);
+        assert_eq!((layout.width, layout.height), (1920, 1080));
+        assert_eq!(layout.eis_regions(&outputs), [region(0, 0, 1920, 1080)]);
+        assert!(LayoutBox::new(&[unsized_output], unsized_output).is_empty());
     }
 }

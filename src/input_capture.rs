@@ -8,7 +8,7 @@ use crate::{
     backend::{get_wlconnection, get_zbus_connection},
     remotedesktop::{
         LuminousData, RESTORE_DATA_VERSION, RemoteInfo, RestoreData, VENDOR_NAME,
-        get_monitor_info_from_socket, space_size,
+        get_monitor_info_from_socket,
     },
     request::RequestInterface,
     session::{DeviceType, Session, SessionType, append_session},
@@ -526,11 +526,6 @@ impl InputCapture {
                 .iter()
                 .find(|output_info| output_info.name == data.display)
         {
-            let libwayshot::Size {
-                width: space_width,
-                height: space_height,
-            } = space_size(&connection);
-
             let libwayshot::region::Position { x, y } = display.logical_region.inner.position;
             let libwayshot::region::Size { width, height } = display.logical_region.inner.size;
             RemoteInfo {
@@ -538,8 +533,6 @@ impl InputCapture {
                 y,
                 width,
                 height,
-                space_width,
-                space_height,
                 output_name: display.name.to_owned(),
                 wl_output: display.wl_output.clone(),
             }
@@ -681,7 +674,7 @@ impl InputCapture {
             .send(EisServerMsg::NewListener(
                 listener,
                 session_handle.to_string(),
-                self.region,
+                vec![self.region],
             ))
             .unwrap();
 
