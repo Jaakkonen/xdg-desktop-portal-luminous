@@ -22,7 +22,7 @@ use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 type EisServerSender = Sender<EisServerMsg>;
 type InputEventReceiver = Arc<StdMutex<Receiver<InputEvent>>>;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EisRegion {
     pub x: u32,
     pub y: u32,
@@ -76,11 +76,11 @@ struct ContextState {
     connection: Option<Connection>,
     sequence: u32,
     instant: Instant,
-    region: EisRegion,
+    regions: Vec<EisRegion>,
 }
 
 impl ContextState {
-    fn new(region: EisRegion) -> Self {
+    fn new(regions: Vec<EisRegion>) -> Self {
         Self {
             seat: None,
             device_keyboard: None,
@@ -93,7 +93,7 @@ impl ContextState {
             connection: None,
             sequence: 0,
             instant: Instant::now(),
-            region,
+            regions,
         }
     }
     fn handle_input_request(&mut self, request: InputRequest) {
@@ -217,7 +217,7 @@ impl ContextState {
                         "keyboard",
                         BitFlags::from_flag(DeviceCapability::Keyboard),
                         advertise_keyboard_keymap,
-                        self.region,
+                        &self.regions,
                         &request.seat,
                     ));
                 }
@@ -230,7 +230,7 @@ impl ContextState {
                             | DeviceCapability::Button
                             | DeviceCapability::Scroll,
                         |_| {},
-                        self.region,
+                        &self.regions,
                         &request.seat,
                     ));
                 }
@@ -240,7 +240,7 @@ impl ContextState {
                         "touch",
                         BitFlags::from_flag(DeviceCapability::Touch),
                         |_| {},
-                        self.region,
+                        &self.regions,
                         &request.seat,
                     ));
                 }
@@ -254,7 +254,7 @@ impl ContextState {
                             | DeviceCapability::Button
                             | DeviceCapability::Scroll,
                         |_| {},
-                        self.region,
+                        &self.regions,
                         &request.seat,
                     ));
                 }
@@ -263,7 +263,7 @@ impl ContextState {
                         "scroll",
                         BitFlags::from_flag(DeviceCapability::Scroll),
                         |_| {},
-                        self.region,
+                        &self.regions,
                         &request.seat,
                     ));
                 }
@@ -272,7 +272,7 @@ impl ContextState {
                         "button",
                         BitFlags::from_flag(DeviceCapability::Button),
                         |_| {},
-                        self.region,
+                        &self.regions,
                         &request.seat,
                     ));
                 }
@@ -281,7 +281,7 @@ impl ContextState {
                         "text",
                         DeviceCapability::Text.into(),
                         |_| {},
-                        self.region,
+                        &self.regions,
                         &request.seat,
                     ));
                 }
@@ -308,16 +308,19 @@ fn add_device(
     name: &str,
     capabilities: BitFlags<DeviceCapability>,
     before_done_cb: impl for<'a> FnOnce(&'a reis::request::Device),
-    EisRegion {
-        x,
-        y,
-        width,
-        height,
-    }: EisRegion,
+    regions: &[EisRegion],
     seat: &reis::request::Seat,
 ) -> reis::request::Device {
     let device = seat.add_device(Some(name), DeviceType::Virtual, capabilities, |device| {
-        device.device().region(x, y, width, height, 1.0);
+        for &EisRegion {
+            x,
+            y,
+            width,
+            height,
+        } in regions
+        {
+            device.device().region(x, y, width, height, 1.0);
+        }
         before_done_cb(device);
     });
     device.resumed();
@@ -351,7 +354,7 @@ impl State {
         &mut self,
         context: eis::Context,
         session_handle: String,
-        region: EisRegion,
+        regions: Vec<EisRegion>,
     ) -> io::Result<calloop::PostAction> {
         tracing::info!(
             "New connection for session {}: {:?}",
@@ -360,7 +363,7 @@ impl State {
         );
 
         let source = EisRequestSource::new(context, Id::unique().0);
-        let context_state = ContextState::new(region);
+        let context_state = ContextState::new(regions);
         let session_handle_clone = session_handle.clone();
         self.sessions.insert(session_handle, context_state);
         self.handle
@@ -529,7 +532,7 @@ impl State {
 
 #[allow(clippy::enum_variant_names)]
 pub enum EisServerMsg {
-    NewListener(eis::Listener, String, EisRegion),
+    NewListener(eis::Listener, String, Vec<EisRegion>),
     RemoveListener(String),
     StopContext(String),
     ActiveContext(String),
@@ -554,7 +557,7 @@ pub fn start() -> (Sender<EisServerMsg>, Receiver<InputEvent>) {
         let _ = handle.insert_source(msg_channel, |event, _, state| {
             if let calloop::channel::Event::Msg(msg) = event {
                 match msg {
-                    EisServerMsg::NewListener(listener, session_handle, region) => {
+                    EisServerMsg::NewListener(listener, session_handle, regions) => {
                         let listener_source = EisListenerSource::new(listener);
                         let session_handle_2 = session_handle.clone();
                         let token = state
@@ -565,7 +568,7 @@ pub fn start() -> (Sender<EisServerMsg>, Receiver<InputEvent>) {
                                     state.handle_new_connection(
                                         context,
                                         session_handle.clone(),
-                                        region,
+                                        regions.clone(),
                                     )
                                 },
                             )
